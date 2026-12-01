@@ -1,0 +1,60 @@
+name: 校验插件 PR
+
+# PR 阶段再查一遍索引和 Issue 指纹：
+# 1. 确认 plugins.json 的每个条目结构合法；
+# 2. 确认 PR 对应的 Issue 仍开启且未被修改。
+#
+# 指纹不匹配说明 Issue 在检查后被改过，需要回复 /retest 重新验证。
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  validate:
+    name: 校验索引条目与 Issue 指纹
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出 PR 合并结果
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: 校验 plugins.json
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('node:fs')
+            const crypto = require('node:crypto')
+
+            const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/
+            const entries = JSON.parse(fs.readFileSync('plugins.json', 'utf8'))
+            if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+              throw new Error('plugins.json 的根节点必须是对象。')
+            }
+
+            for (const [id, record] of Object.entries(entries)) {
+              if (!ID_PATTERN.test(id)) throw new Error(`条目名 ${id} 不是 owner/repo 形式。`)
+              if (!record || typeof record !== 'object') throw new Error(`条目 ${id} 不是对象。`)
+              for (const key of ['module', 'description', 'repo']) {
+                if (typeof record[key] !== 'string') throw new Error(`条目 ${id} 缺少字段 ${key}。`)
+              }
+              if (!['plugin', 'template'].includes(record.kind)) throw new Error(`条目 ${id} 的条目类型无效。`)
+              if (!['release', 'branch'].includes(record.source)) throw new Error(`条目 ${id} 的发行方式无效。`)
+              if (record.source === 'branch' && !record.branch) throw new Error(`条目 ${id} 缺少分支。`)
+              if (record.withdrawn !== undefined && typeof record.withdrawn !== 'string') {
+                throw new Error(`条目 ${id} 的下架原因无效。`)
+              }
+            }
+
+            const marker = context.payload.pull_request.body?.match(/<!-- mas-issue:([0-9]+):([a-f0-9]{64}) -->/)
+            if (!marker) return
+
+            const {data: issue} = await github.rest.issues.get({...context.repo, issue_number: Number(marker[1])})
+            const digest = crypto.createHash('sha256')
+              .update(JSON.stringify([issue.title, issue.body])).digest('hex')
+            if (issue.state !== 'open') throw new Error(`Issue #${marker[1]} 已关闭，请重新提交投稿。`)
+            if (digest !== marker[2]) throw new Error(`Issue #${marker[1]} 在检查后被修改，请回复 /retest 重新检查。`)

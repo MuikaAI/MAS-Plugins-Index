@@ -1,0 +1,45 @@
+name: 下架条目
+
+# 下架已收录条目或恢复收录。由 Issue 表单「下架条目」（plugin-withdraw 标签）触发，
+# 也接受投稿者或维护者在 Issue 下回复 /retest 重新检查。
+#
+# 下架不跑加载测试；恢复收录会重新检出仓库并测试，实际流程见 _plugin_submission.yml。
+on:
+  issues:
+    types: [opened, reopened, edited]
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: plugin-withdraw-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  submission:
+    name: 下架投稿
+    # 只处理带 plugin-withdraw 标签（或表单预填标题）的 Issue；
+    # /retest 仅限 Issue 作者本人或仓库成员。
+    if: >-
+      github.event.issue.state == 'open' &&
+      (
+        contains(github.event.issue.labels.*.name, 'plugin-withdraw') ||
+        startsWith(github.event.issue.title, 'Withdraw:')
+      ) &&
+      (
+        github.event_name == 'issues' ||
+        (
+          github.event_name == 'issue_comment' &&
+          !github.event.issue.pull_request &&
+          github.event.comment.body == '/retest' &&
+          (
+            github.event.comment.user.login == github.event.issue.user.login ||
+            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+          )
+        )
+      )
+    uses: ./.github/workflows/_plugin_submission.yml
+    with:
+      operation: withdraw
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

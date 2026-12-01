@@ -1,0 +1,30 @@
+name: 下架条目
+description: 把条目从索引下架，或恢复已下架的条目
+title: "Withdraw: "
+labels: ["Plugin", "plugin-withdraw"]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: 条目名
+      description: 已收录条目的 owner/repo。
+      placeholder: MuikaAI/MAS-Plugin-Status
+    validations:
+      required: true
+
+  - type: dropdown
+    id: action
+    attributes:
+      label: 操作
+      options: [下架, 恢复收录]
+      default: 0
+    validations:
+      required: true
+
+  - type: textarea
+    id: reason
+    attributes:
+      label: 下架原因
+      description: 下架时必填；恢复收录时可省略。
+    validations:
+      required: false

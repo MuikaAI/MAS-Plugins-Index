@@ -1,0 +1,45 @@
+name: 更新条目
+
+# 修改已收录条目。由 Issue 表单「更新条目」（plugin-update 标签）触发，
+# 也接受投稿者或维护者在 Issue 下回复 /retest 重新检查。
+#
+# 实际流程见 _plugin_submission.yml：解析表单 → 隔离测试 → 创建 PR → 回报结果。
+on:
+  issues:
+    types: [opened, reopened, edited]
+  issue_comment:
+    types: [created]
+
+concurrency:
+  group: plugin-update-${{ github.event.issue.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  submission:
+    name: 更新投稿
+    # 只处理带 plugin-update 标签（或表单预填标题）的 Issue；
+    # /retest 仅限 Issue 作者本人或仓库成员。
+    if: >-
+      github.event.issue.state == 'open' &&
+      (
+        contains(github.event.issue.labels.*.name, 'plugin-update') ||
+        startsWith(github.event.issue.title, 'Update:')
+      ) &&
+      (
+        github.event_name == 'issues' ||
+        (
+          github.event_name == 'issue_comment' &&
+          !github.event.issue.pull_request &&
+          github.event.comment.body == '/retest' &&
+          (
+            github.event.comment.user.login == github.event.issue.user.login ||
+            contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+          )
+        )
+      )
+    uses: ./.github/workflows/_plugin_submission.yml
+    with:
+      operation: update
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

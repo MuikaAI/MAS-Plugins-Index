@@ -1,0 +1,458 @@
+name: 插件投稿流程
+
+# 发布、更新、下架三个入口工作流共用的投稿流程。
+#
+#   prepare  解析 Issue 表单，校验条目并生成写入请求
+#   test     在隔离容器中加载插件或渲染人格模板
+#   publish  更新 plugins.json / README.md 并创建或更新 PR
+#   comment  在 Issue 中回报检查结果
+#
+# 本文件不监听事件，只由 .github/workflows/plugin_*.yml 通过 workflow_call 调用。
+on:
+  workflow_call:
+    inputs:
+      operation:
+        description: 投稿类型：add / update / withdraw
+        required: true
+        type: string
+    secrets:
+      APP_ID:
+        required: true
+      APP_PRIVATE_KEY:
+        required: true
+
+jobs:
+  prepare:
+    name: 解析投稿表单
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      request: ${{ steps.parse.outputs.request }}
+      error: ${{ steps.parse.outputs.error }}
+      test: ${{ steps.parse.outputs.test }}
+    steps:
+      - name: 检出默认分支
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: 解析表单并校验条目
+        id: parse
+        uses: actions/github-script@v7
+        env:
+          OPERATION: ${{ inputs.operation }}
+        with:
+          script: |
+            const fs = require('node:fs')
+            const crypto = require('node:crypto')
+
+            const operation = process.env.OPERATION
+            const {issue} = context.payload
+            const ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/
+            const REPO_PATTERN = /^https:\/\/github\.com\/([A-Za-z0-9-]+)\/([A-Za-z0-9_.-]+?)\/?$/i
+
+            /** GitHub 会把每个 Issue 表单字段渲染成 "### 标签" 加空行和后值。 */
+            function parseFields(body) {
+              const panels = (body || '').split(/^### ([^\r\n]+)\r?\n/gm)
+              const fields = new Map()
+              for (let index = 1; index < panels.length; index += 2) {
+                const label = panels[index].trim()
+                const value = panels[index + 1].trim()
+                if (!value || value === '_No response_') continue
+                if (fields.has(label)) throw new Error(`表单字段「${label}」重复。`)
+                fields.set(label, value)
+              }
+              return fields
+            }
+
+            function field(fields, label, fallback = null) {
+              const value = fields.get(label)
+              if (value === undefined || value === '') {
+                if (fallback === null) throw new Error(`请填写「${label}」。`)
+                return fallback
+              }
+              return value
+            }
+
+            function normalizeId(value) {
+              const id = String(value || '').trim().toLowerCase()
+              if (!ID_PATTERN.test(id)) throw new Error('条目名必须是 owner/repo 形式的 GitHub 仓库。')
+              return id
+            }
+
+            function normalizeRecord(record) {
+              if (!record.description) throw new Error('插件描述不能为空。')
+              if (!['plugin', 'template'].includes(record.kind)) throw new Error('条目类型必须是 plugin 或 template。')
+              if (!['release', 'branch'].includes(record.source)) throw new Error('发行方式必须是 release 或 branch。')
+              const repo = String(record.repo || '').match(REPO_PATTERN)
+              if (!repo) throw new Error('项目链接必须是 https://github.com/owner/repo。')
+              record.repo = `https://github.com/${repo[1]}/${repo[2]}`
+              if (record.source === 'branch') {
+                if (!record.branch) throw new Error('发行方式为 branch 时必须填写分支。')
+              } else {
+                delete record.branch
+              }
+              if (record.kind === 'template' && !record.module) throw new Error('人格模板必须填写入口文件。')
+              return record
+            }
+
+            /** 重新检查期间把旧 PR 转回草稿，避免未验证的结果被合并。 */
+            async function convertOpenPrToDraft(head) {
+              const {data: prs} = await github.rest.pulls.list({...context.repo, head, state: 'open'})
+              for (const pr of prs) {
+                if (pr.draft) continue
+                await github.graphql(
+                  'mutation($id: ID!) {convertPullRequestToDraft(input: {pullRequestId: $id}) {pullRequest {id}}}',
+                  {id: pr.node_id},
+                )
+              }
+            }
+
+            try {
+              if (issue.state !== 'open') throw new Error('Issue 已关闭，不再处理投稿。')
+
+              const fields = parseFields(issue.body)
+              const entries = JSON.parse(fs.readFileSync('plugins.json', 'utf8'))
+              if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+                throw new Error('plugins.json 的根节点必须是对象。')
+              }
+
+              await convertOpenPrToDraft(`${context.repo.owner}:plugin/${operation}-${issue.number}`)
+
+              let id
+              let record
+              let previous = null
+              let test = true
+
+              if (operation === 'add') {
+                id = normalizeId(field(fields, '插件名'))
+                if (entries[id]) throw new Error(`条目 ${id} 已存在。如需修改，请使用「更新条目」表单。`)
+                const source = field(fields, '发行方式', 'release')
+                record = {
+                  module: field(fields, '入口', ''),
+                  description: field(fields, '插件描述'),
+                  repo: `https://github.com/${id}`,
+                  kind: field(fields, '条目类型', 'plugin'),
+                  source,
+                }
+                if (source === 'branch') record.branch = field(fields, '分支')
+              } else if (operation === 'update') {
+                id = normalizeId(field(fields, '条目名'))
+                previous = entries[id]
+                if (!previous) throw new Error(`找不到条目 ${id}。`)
+                record = {...previous}
+                const description = field(fields, '插件描述', '')
+                if (description) record.description = description
+                const repo = field(fields, '项目链接', '')
+                if (repo) record.repo = repo
+                const kind = field(fields, '条目类型', '保持')
+                if (kind !== '保持') record.kind = kind
+                const source = field(fields, '发行方式', '保持')
+                if (source !== '保持') record.source = source
+                const branch = field(fields, '分支', '')
+                if (branch) record.branch = branch
+                const module = field(fields, '入口', '')
+                if (module) record.module = module === 'auto' ? '' : module
+              } else if (operation === 'withdraw') {
+                id = normalizeId(field(fields, '条目名'))
+                previous = entries[id]
+                if (!previous) throw new Error(`找不到条目 ${id}。`)
+                record = {...previous}
+                const action = field(fields, '操作', '下架')
+                if (action === '下架') {
+                  record.withdrawn = field(fields, '下架原因')
+                  test = false
+                } else if (action === '恢复收录') {
+                  delete record.withdrawn
+                } else {
+                  throw new Error('操作必须是「下架」或「恢复收录」。')
+                }
+              } else {
+                throw new Error(`未知的投稿类型 ${operation}。`)
+              }
+
+              normalizeRecord(record)
+
+              const fence = String.fromCharCode(96).repeat(3)
+              const rawConfig = field(fields, '插件配置', '')
+              const config = rawConfig.startsWith(fence) && rawConfig.endsWith(fence)
+                ? rawConfig.split(/\r?\n/).slice(1, -1).join('\n')
+                : rawConfig
+              const digest = crypto.createHash('sha256')
+                .update(JSON.stringify([issue.title, issue.body])).digest('hex')
+
+              core.setOutput('request', JSON.stringify({id, record, previous, config, digest}))
+              core.setOutput('test', String(test))
+            } catch (error) {
+              core.setOutput('error', error.message)
+              core.setOutput('test', 'false')
+            }
+
+  test:
+    name: 隔离环境测试
+    needs: prepare
+    if: needs.prepare.outputs.test == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      revision: ${{ steps.run.outputs.revision }}
+    steps:
+      - name: 检出默认分支
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      # 投稿代码只在无凭据、无宿主权限的容器里执行。
+      - name: 在独立容器中加载投稿
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST: ${{ needs.prepare.outputs.request }}
+        run: |
+          printf '%s' "$REQUEST" > "$RUNNER_TEMP/mas-submission.json"
+          chmod 644 "$RUNNER_TEMP/mas-submission.json"
+          tag=$(gh api repos/Moemu/Muika-After-Story/releases/latest --jq .tag_name)
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$marker"
+          set +e
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 2g \
+            --user 65534:65534 --env HOME=/tmp --env "MAS_TAG=$tag" \
+            --mount "type=bind,src=$PWD/plugin_test.py,dst=/opt/plugin_test.py,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/mas-submission.json,dst=/opt/submission.json,readonly" \
+            python:3.12 bash -euc '
+              git clone --quiet --depth 1 --branch "$MAS_TAG" https://github.com/Moemu/Muika-After-Story.git /tmp/mas
+              python -m venv /tmp/venv
+              /tmp/venv/bin/python -m pip install --quiet /tmp/mas packaging
+              cd /tmp
+              /tmp/venv/bin/python /opt/plugin_test.py --check /opt/submission.json
+            ' 2>&1 | tee "$RUNNER_TEMP/mas-test.log"
+          status=${PIPESTATUS[0]}
+          echo "::$marker::"
+          if [[ "$status" -ne 0 ]]; then exit "$status"; fi
+          revision=$(tail -n 1 "$RUNNER_TEMP/mas-test.log")
+          [[ "$revision" =~ ^MAS_CHECK=([0-9a-f]{40}|withdrawn)$ ]] || exit 1
+          echo "revision=${revision#MAS_CHECK=}" >> "$GITHUB_OUTPUT"
+
+      - name: 保存测试日志
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: mas-test-log
+          path: ${{ runner.temp }}/mas-test.log
+          if-no-files-found: ignore
+
+  publish:
+    name: 更新索引并创建 PR
+    needs: [prepare, test]
+    if: >-
+      needs.prepare.result == 'success' &&
+      needs.prepare.outputs.error == '' &&
+      (needs.test.result == 'success' || needs.test.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      pr_url: ${{ steps.pull.outputs.pull-request-url }}
+    steps:
+      - name: 检出默认分支
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      # 写入前再核对一次 Issue 指纹和条目状态，防止检查后被并发修改。
+      - name: 写入索引
+        id: write
+        uses: actions/github-script@v7
+        env:
+          REQUEST: ${{ needs.prepare.outputs.request }}
+          OPERATION: ${{ inputs.operation }}
+        with:
+          script: |
+            const fs = require('node:fs')
+            const crypto = require('node:crypto')
+
+            const operation = process.env.OPERATION
+            const {id, record, previous, digest} = JSON.parse(process.env.REQUEST)
+            const issueNumber = context.issue.number
+            const {data: issue} = await github.rest.issues.get({...context.repo, issue_number: issueNumber})
+            const current = crypto.createHash('sha256')
+              .update(JSON.stringify([issue.title, issue.body])).digest('hex')
+            const entries = JSON.parse(fs.readFileSync('plugins.json', 'utf8'))
+
+            if (issue.state !== 'open' || current !== digest ||
+                JSON.stringify(entries[id] ?? null) !== JSON.stringify(previous)) {
+              throw new Error('Issue 或索引条目已变化。请回复 /retest 重新检查。')
+            }
+
+            entries[id] = record
+            fs.writeFileSync('plugins.json', JSON.stringify(entries, null, 4))
+
+            const titles = {
+              add: '[Plugin] ' + id,
+              update: '[Plugin Update] ' + id,
+              withdraw: '[Plugin Withdraw] ' + id,
+            }
+            const commits = {
+              add: 'Plugin: ' + id,
+              update: 'Plugin Update: ' + id,
+              withdraw: 'Plugin Withdraw: ' + id,
+            }
+            core.setOutput('title', titles[operation])
+            core.setOutput('commit', commits[operation])
+            core.setOutput('digest', digest)
+
+      - name: 准备 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 生成 README
+        run: |
+          python -m pip install --quiet jinja2
+          python plugin_test.py --render .
+
+      - name: 生成 App Token
+        id: token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: 配置提交身份
+        run: |
+          git config user.name "MuiceAI[bot]"
+          git config user.email "1405895+MuiceAI[bot]@users.noreply.github.com"
+
+      - name: 创建或更新 Pull Request
+        id: pull
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ steps.token.outputs.token }}
+          author: "MuiceAI[bot] <1405895+MuiceAI[bot]@users.noreply.github.com>"
+          committer: "MuiceAI[bot] <1405895+MuiceAI[bot]@users.noreply.github.com>"
+          commit-message: ${{ steps.write.outputs.commit }}
+          branch: plugin/${{ inputs.operation }}-${{ github.event.issue.number }}
+          delete-branch: true
+          title: ${{ steps.write.outputs.title }}
+          body: |
+            Closes #${{ github.event.issue.number }}
+
+            CI: ${{ needs.test.outputs.revision || 'withdrawn' }}
+
+            <!-- mas-issue:${{ github.event.issue.number }}:${{ steps.write.outputs.digest }} -->
+          labels: Plugin
+          draft: false
+          add-paths: |
+            plugins.json
+            README.md
+
+      # create-pull-request 不会更新已存在 PR 的正文；重新检查后先同步 Issue 指纹，
+      # 这样后续 ready_for_review 触发的 PR 校验读取的就是新正文。
+      - name: 同步 PR 正文
+        if: steps.pull.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PR_NUMBER: ${{ steps.pull.outputs.pull-request-number }}
+          PR_BODY: |
+            Closes #${{ github.event.issue.number }}
+
+            CI: ${{ needs.test.outputs.revision || 'withdrawn' }}
+
+            <!-- mas-issue:${{ github.event.issue.number }}:${{ steps.write.outputs.digest }} -->
+        run: |
+          gh pr edit "$PR_NUMBER" --body "$PR_BODY"
+
+      - name: 将已验证的 PR 标记为可审查
+        if: steps.pull.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          PR_NUMBER: ${{ steps.pull.outputs.pull-request-number }}
+        run: |
+          if [[ "$(gh pr view "$PR_NUMBER" --json isDraft --jq .isDraft)" == true ]]; then
+            gh pr ready "$PR_NUMBER"
+          fi
+
+  comment:
+    name: 回复投稿者
+    needs: [prepare, test, publish]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: 下载测试日志
+        if: needs.test.result == 'failure'
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: mas-test-log
+          path: ${{ runner.temp }}/mas-test-log
+
+      - name: 生成 App Token
+        id: token
+        uses: actions/create-github-app-token@v1
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: 在 Issue 回复结果
+        uses: actions/github-script@v7
+        env:
+          OPERATION: ${{ inputs.operation }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          PREPARE_ERROR: ${{ needs.prepare.outputs.error }}
+          TEST_RESULT: ${{ needs.test.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          PR_URL: ${{ needs.publish.outputs.pr_url }}
+        with:
+          github-token: ${{ steps.token.outputs.token }}
+          script: |
+            const fs = require('node:fs')
+            const path = require('node:path')
+
+            const operation = process.env.OPERATION
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`
+            const logPath = path.join(process.env.RUNNER_TEMP, 'mas-test-log', 'mas-test.log')
+            const log = fs.existsSync(logPath) ? fs.readFileSync(logPath, 'utf8').slice(-8000) : ''
+            const escape = (text) => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+
+            const headings = {
+              add: '插件发布检查结果',
+              update: '条目更新检查结果',
+              withdraw: '插件下架结果',
+            }
+
+            const failures = []
+            if (process.env.PREPARE_RESULT === 'failure' || process.env.PREPARE_ERROR) {
+              failures.push(process.env.PREPARE_ERROR || '表单解析失败，请查看工作流日志。')
+            }
+            if (process.env.TEST_RESULT === 'failure') failures.push('隔离环境测试未通过。')
+            if (process.env.PUBLISH_RESULT === 'failure') failures.push('索引更新或 PR 创建失败。')
+
+            let body = `## 📃 ${headings[operation]}\n\n`
+            if (failures.length > 0) {
+              body += '**❌ 啊嘞嘞？检查失败了喵！？**\n\n'
+              body += failures.map((item) => `- ${item}`).join('\n') + '\n'
+              if (log) body += `\n<details><summary>测试日志</summary>\n\n<pre>${escape(log)}</pre>\n\n</details>\n`
+              body += `\n[完整工作流日志](${runUrl})\n\n`
+            } else if (process.env.PUBLISH_RESULT === 'success') {
+              body += '**✅ Kira~检查通过了喵✨**\n\n'
+              if (process.env.PR_URL) body += `已创建 Pull Request：${process.env.PR_URL}\n\n`
+              body += '请等待 [沐雪的好朋友们](https://github.com/orgs/MuikaAI/people) 审阅，他们会看看还有什么可以优化的地方！\n\n'
+            } else {
+              return
+            }
+
+            body += '---\n\n'
+            body += '💡 修正后请在 Issue 线程回复 `/retest` 重新检查。\n\n'
+            body += '<small>Powered by [MuiceAI](https://github.com/apps/MuiceAI) Workflow</small>'
+
+            await github.rest.issues.createComment({...context.repo, issue_number: context.issue.number, body})

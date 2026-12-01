@@ -7,7 +7,9 @@
   <p align="center">Muika-After-Story 的插件索引库</p>
 </div>
 
-如果您是开发者，可参考 [贡献指南](./CONTRIBUTING.md) 将插件上传至插件库
+如果您是开发者，可参考 [贡献指南](./CONTRIBUTING.md) 将插件或模板提交至索引库。
 
 # 插件列表🧩
 
+| 条目 | 描述 |
+| --- | --- |

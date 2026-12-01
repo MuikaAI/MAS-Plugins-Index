@@ -1,0 +1,72 @@
+name: 更新条目
+description: 修改已收录条目的描述、仓库、类型、发行方式或入口
+title: "Update: "
+labels: ["Plugin", "plugin-update"]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: 条目名
+      description: 已收录条目的 owner/repo。条目名保持不变。
+      placeholder: MuikaAI/MAS-Plugin-Status
+    validations:
+      required: true
+
+  - type: input
+    id: description
+    attributes:
+      label: 插件描述
+      description: 留空保持现有描述。
+    validations:
+      required: false
+
+  - type: input
+    id: repo
+    attributes:
+      label: 项目链接
+      description: 仅迁移仓库时填写，留空保持现有链接。
+    validations:
+      required: false
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 条目类型
+      options: [保持, plugin, template]
+      default: 0
+    validations:
+      required: true
+
+  - type: dropdown
+    id: source
+    attributes:
+      label: 发行方式
+      options: [保持, release, branch]
+      default: 0
+    validations:
+      required: true
+
+  - type: input
+    id: branch
+    attributes:
+      label: 分支
+      description: 留空保持现有分支；发行方式改为 release 时自动移除。
+    validations:
+      required: false
+
+  - type: input
+    id: module
+    attributes:
+      label: 入口
+      description: 留空保持现有入口；填写 auto 恢复默认入口。
+    validations:
+      required: false
+
+  - type: textarea
+    id: config
+    attributes:
+      label: 插件配置
+      description: 供 CI 重新加载插件使用的 .env 配置。请只填写可公开的键值。
+      render: dotenv
+    validations:
+      required: false
