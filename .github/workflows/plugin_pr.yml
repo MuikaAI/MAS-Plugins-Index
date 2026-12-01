@@ -15,7 +15,8 @@ permissions:
 
 jobs:
   validate:
-    name: 校验索引条目与 Issue 指纹
+    # 仓库分支保护要求名为 validate 的检查；job 名保持 validate 以兼容该规则。
+    name: validate
     runs-on: ubuntu-latest
     steps:
       - name: 检出 PR 合并结果
