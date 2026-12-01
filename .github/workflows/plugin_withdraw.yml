@@ -17,12 +17,12 @@ concurrency:
 jobs:
   submission:
     name: 下架投稿
-    # 只处理带 plugin-withdraw 标签（或表单预填标题）的 Issue；
+    # 只处理带 Withdraw 标签（或表单预填标题）的 Issue；
     # /retest 仅限 Issue 作者本人或仓库成员。
     if: >-
       github.event.issue.state == 'open' &&
       (
-        contains(github.event.issue.labels.*.name, 'plugin-withdraw') ||
+        contains(github.event.issue.labels.*.name, 'Withdraw') ||
         startsWith(github.event.issue.title, 'Withdraw:')
       ) &&
       (

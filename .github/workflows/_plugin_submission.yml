@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      issues: write
       pull-requests: write
     outputs:
       request: ${{ steps.parse.outputs.request }}
@@ -111,6 +112,37 @@ jobs:
               }
             }
 
+            // 类型标签（Plugin / Template）和动作标签（Add / Update / Withdraw）分开维护。
+            const LABEL_COLORS = {
+              Add: '0e8a16',
+              Update: '1d76db',
+              Withdraw: 'd93f0b',
+              Plugin: '7057ff',
+              Template: '0075ca',
+            }
+            const ACTION_LABELS = {add: 'Add', update: 'Update', withdraw: 'Withdraw'}
+            const ALL_LABELS = ['Add', 'Update', 'Withdraw', 'Plugin', 'Template']
+
+            async function ensureLabel(name) {
+              try {
+                await github.rest.issues.getLabel({...context.repo, name})
+              } catch (error) {
+                if (error.status !== 404) throw error
+                await github.rest.issues.createLabel({...context.repo, name, color: LABEL_COLORS[name] || 'ededed'})
+              }
+            }
+
+            /** 按本次投稿的动作和条目类型各打一个标签，并清掉其他投稿标签。 */
+            async function setSubmissionLabels(kind) {
+              const actionLabel = ACTION_LABELS[operation]
+              const kindLabel = kind === 'template' ? 'Template' : 'Plugin'
+              for (const name of ALL_LABELS) await ensureLabel(name)
+              await github.rest.issues.addLabels({...context.repo, issue_number: issue.number, labels: [actionLabel, kindLabel]})
+              for (const name of ALL_LABELS.filter((item) => item !== actionLabel && item !== kindLabel)) {
+                await github.rest.issues.removeLabel({...context.repo, issue_number: issue.number, name}).catch(() => {})
+              }
+            }
+
             try {
               if (issue.state !== 'open') throw new Error('Issue 已关闭，不再处理投稿。')
 
@@ -175,6 +207,7 @@ jobs:
               }
 
               normalizeRecord(record)
+              await setSubmissionLabels(record.kind)
 
               const fence = String.fromCharCode(96).repeat(3)
               const rawConfig = field(fields, '插件配置', '')
@@ -308,6 +341,10 @@ jobs:
             core.setOutput('title', titles[operation])
             core.setOutput('commit', commits[operation])
             core.setOutput('digest', digest)
+            core.setOutput('labels', [
+              record.kind === 'template' ? 'Template' : 'Plugin',
+              {add: 'Add', update: 'Update', withdraw: 'Withdraw'}[operation],
+            ].join('\n'))
 
       - name: 准备 Python
         uses: actions/setup-python@v5
@@ -348,7 +385,7 @@ jobs:
             CI: ${{ needs.test.outputs.revision || 'withdrawn' }}
 
             <!-- mas-issue:${{ github.event.issue.number }}:${{ steps.write.outputs.digest }} -->
-          labels: Plugin
+          labels: ${{ steps.write.outputs.labels }}
           draft: false
           add-paths: |
             plugins.json
@@ -452,7 +489,13 @@ jobs:
             }
 
             body += '---\n\n'
-            body += '💡 修正后请在 Issue 线程回复 `/retest` 重新检查。\n\n'
+            if (failures.length > 0) {
+              body += '💡 修正后请在 Issue 线程回复 `/retest` 重新检查。\n\n'
+            } else if (operation === 'withdraw') {
+              body += '💡 如需恢复收录，请重新提交「下架条目」表单并选择「恢复收录」。\n\n'
+            } else {
+              body += '💡 如需调整投稿内容，编辑 Issue 后回复 `/retest` 重新检查。\n\n'
+            }
             body += '<small>Powered by [MuiceAI](https://github.com/apps/MuiceAI) Workflow</small>'
 
             await github.rest.issues.createComment({...context.repo, issue_number: context.issue.number, body})

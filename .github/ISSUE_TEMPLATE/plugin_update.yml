@@ -1,7 +1,7 @@
 name: 更新条目
 description: 修改已收录条目的描述、仓库、类型、发行方式或入口
 title: "Update: "
-labels: ["Plugin", "plugin-update"]
+labels: ["Update"]
 body:
   - type: input
     id: name

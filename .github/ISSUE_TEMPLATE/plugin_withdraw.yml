@@ -1,7 +1,7 @@
 name: 下架条目
 description: 把条目从索引下架，或恢复已下架的条目
 title: "Withdraw: "
-labels: ["Plugin", "plugin-withdraw"]
+labels: ["Withdraw"]
 body:
   - type: input
     id: name

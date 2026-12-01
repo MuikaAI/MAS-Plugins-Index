@@ -17,12 +17,12 @@ concurrency:
 jobs:
   submission:
     name: 更新投稿
-    # 只处理带 plugin-update 标签（或表单预填标题）的 Issue；
+    # 只处理带 Update 标签（或表单预填标题）的 Issue；
     # /retest 仅限 Issue 作者本人或仓库成员。
     if: >-
       github.event.issue.state == 'open' &&
       (
-        contains(github.event.issue.labels.*.name, 'plugin-update') ||
+        contains(github.event.issue.labels.*.name, 'Update') ||
         startsWith(github.event.issue.title, 'Update:')
       ) &&
       (

@@ -16,7 +16,7 @@
 - **更新条目**：修改已收录条目的描述、仓库、类型、发行方式或入口
 - **下架条目**：从索引移除条目，或恢复已下架的条目
 
-提交后工作流会自动在隔离环境中检查插件加载或模板渲染，通过后由 MuiceAI Bot 创建 Pull Request。
+提交后工作流会自动在隔离环境中检查插件加载或模板渲染，通过后由 MuiceAI Bot 创建 Pull Request。Issue 会按类型打上 `Plugin` / `Template` 标签，按动作打上 `Add` / `Update` / `Withdraw` 标签。
 
 > [!TIP]
 >

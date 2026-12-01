@@ -1,7 +1,7 @@
 name: 发布插件
 description: 把新的 MAS 插件或人格模板收录到索引
-title: "Plugin: "
-labels: ["Plugin", "plugin-add"]
+title: "Add: "
+labels: ["Add"]
 body:
   - type: input
     id: name
