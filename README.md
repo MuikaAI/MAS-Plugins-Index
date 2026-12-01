@@ -9,8 +9,12 @@
 
 如果您是开发者，可参考 [贡献指南](./CONTRIBUTING.md) 将插件或模板提交至索引库。
 
-# 插件列表🧩
+# 插件 🧩
 
 | 条目 | 描述 |
 | --- | --- |
 | [muikaai/mas-plugin-status](https://github.com/muikaai/mas-plugin-status) | 基于 nonebot_plugin_htmlrender 的 MAS 状态插件 |
+
+# 人格模板 🎭
+
+暂无收录。

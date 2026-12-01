@@ -22,10 +22,20 @@ LOAD_SUCCESS = "MAS_PLUGIN_LOADED"
 
 
 def render_readme(root: Path) -> None:
-    """使用现有索引和 Jinja 模板生成 README。"""
-    plugins = json.loads((root / "plugins.json").read_text(encoding="utf-8"))
+    """按条目类型分表生成 README。"""
+    entries = json.loads((root / "plugins.json").read_text(encoding="utf-8"))
+    groups: dict[str, dict[str, dict]] = {"plugin": {}, "template": {}}
+    for name, entry in entries.items():
+        if entry.get("withdrawn"):
+            continue
+        kind = "template" if entry.get("kind") == "template" else "plugin"
+        groups[kind][name] = entry
+
     environment = Environment(loader=FileSystemLoader(root), trim_blocks=True, lstrip_blocks=True)
-    rendered = environment.get_template("README.md.jinja2").render(plugins=plugins)
+    rendered = environment.get_template("README.md.jinja2").render(
+        plugins=groups["plugin"],
+        templates=groups["template"],
+    )
 
     (root / "README.md").write_text(rendered, encoding="utf-8")
 

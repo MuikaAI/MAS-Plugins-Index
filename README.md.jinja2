@@ -9,10 +9,26 @@
 
 如果您是开发者，可参考 [贡献指南](./CONTRIBUTING.md) 将插件或模板提交至索引库。
 
-# 插件列表🧩
+# 插件 🧩
 
+{% if plugins %}
 | 条目 | 描述 |
 | --- | --- |
-{% for name, plugin in plugins.items() if not plugin.withdrawn %}
+{% for name, plugin in plugins.items() %}
 | [{{ name }}]({{ plugin.repo }}) | {{ plugin.description }} |
 {% endfor %}
+{% else %}
+暂无收录。
+{% endif %}
+
+# 人格模板 🎭
+
+{% if templates %}
+| 条目 | 描述 |
+| --- | --- |
+{% for name, template in templates.items() %}
+| [{{ name }}]({{ template.repo }}) | {{ template.description }} |
+{% endfor %}
+{% else %}
+暂无收录。
+{% endif %}
