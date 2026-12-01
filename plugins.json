@@ -1,1 +1,10 @@
-{}
+{
+    "muikaai/mas-plugin-status": {
+        "module": "mas_plugin_status",
+        "description": "基于 nonebot_plugin_htmlrender 的 MAS 状态插件",
+        "repo": "https://github.com/muikaai/mas-plugin-status",
+        "kind": "plugin",
+        "source": "branch",
+        "branch": "main"
+    }
+}
