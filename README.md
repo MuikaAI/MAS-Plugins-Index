@@ -13,3 +13,4 @@
 
 | 条目 | 描述 |
 | --- | --- |
+| [muikaai/mas-plugin-status](https://github.com/muikaai/mas-plugin-status) | 基于 nonebot_plugin_htmlrender 的 MAS 状态插件 |
