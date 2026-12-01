@@ -1,0 +1,65 @@
+name: 变更索引条目
+description: 更新来源、发行方式、入口或申请下架
+title: "[变更] "
+body:
+  - type: input
+    id: project-id
+    attributes:
+      label: 条目 ID
+      placeholder: owner/repo
+    validations:
+      required: true
+  - type: input
+    id: repository
+    attributes:
+      label: GitHub 仓库
+    validations:
+      required: false
+  - type: input
+    id: name
+    attributes:
+      label: 显示名
+    validations:
+      required: false
+  - type: textarea
+    id: description
+    attributes:
+      label: 简介
+    validations:
+      required: false
+  - type: dropdown
+    id: source
+    attributes:
+      label: 发行方式
+      options: [保持, release, branch]
+      default: 0
+    validations:
+      required: false
+  - type: input
+    id: branch
+    attributes:
+      label: 指定分支
+    validations:
+      required: false
+  - type: input
+    id: entry
+    attributes:
+      label: 入口
+      description: 填写 auto 可恢复插件默认入口。
+    validations:
+      required: false
+  - type: input
+    id: withdrawn
+    attributes:
+      label: 下架原因
+      description: 填写下架原因或填写 restore 恢复收录。
+    validations:
+      required: false
+  - type: textarea
+    id: config
+    attributes:
+      label: CI 测试配置
+      description: 仅填写可公开的测试键值。
+      render: dotenv
+    validations:
+      required: false

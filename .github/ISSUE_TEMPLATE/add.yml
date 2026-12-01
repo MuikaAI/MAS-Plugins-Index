@@ -1,0 +1,59 @@
+name: 新增索引条目
+description: 投稿 MAS 插件或人格模板
+title: "[新增] "
+body:
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 类型
+      options: [plugin, template]
+    validations:
+      required: true
+  - type: input
+    id: repository
+    attributes:
+      label: GitHub 仓库
+      placeholder: https://github.com/owner/repo
+    validations:
+      required: true
+  - type: input
+    id: name
+    attributes:
+      label: 显示名
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: 简介
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: 发行方式
+      options: [release, branch]
+    validations:
+      required: true
+  - type: input
+    id: branch
+    attributes:
+      label: 指定分支
+      description: 选择 branch 时填写。
+    validations:
+      required: false
+  - type: input
+    id: entry
+    attributes:
+      label: 入口
+      description: 模板填写文件路径。插件偏离目录约定时填写入口文件或包目录。
+    validations:
+      required: false
+  - type: textarea
+    id: config
+    attributes:
+      label: CI 测试配置
+      description: 仅填写可公开的测试键值，请留空真实密钥和私人配置。
+      render: dotenv
+    validations:
+      required: false

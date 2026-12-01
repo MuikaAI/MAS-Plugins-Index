@@ -1,0 +1,165 @@
+name: Submission
+
+on:
+  issues:
+    types: [opened, reopened, edited, closed]
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+concurrency:
+  group: submission-${{ github.event.issue.number }}
+  cancel-in-progress: true
+
+jobs:
+  submission:
+    if: >-
+      (startsWith(github.event.issue.title, '[新增]') || startsWith(github.event.issue.title, '[变更]')) &&
+      (github.event_name == 'issues' ||
+      (github.event.issue.state == 'open' && !github.event.issue.pull_request &&
+      github.event.comment.body == '/retest' &&
+      (github.event.comment.user.login == github.event.issue.user.login ||
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Mark previous PR as awaiting validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE: ${{ github.event.issue.number }}
+        run: |
+          number=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "submission/issue-$ISSUE" --json number,isDraft --jq 'map(select(.isDraft == false))[0].number // empty')
+          if [[ -n "$number" ]]; then
+            gh pr ready --repo "$GITHUB_REPOSITORY" "$number" --undo
+          fi
+
+  check:
+    needs: submission
+    if: github.event.issue.state == 'open'
+    name: MAS load check
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - name: Parse submission
+        env:
+          RUN_TMP: ${{ runner.temp }}
+        run: |
+          mkdir "$RUN_TMP/submission-result"
+          jq '.issue' "$GITHUB_EVENT_PATH" > "$RUN_TMP/issue.json"
+          python scripts/index.py prepare "$RUN_TMP/issue.json" "$RUN_TMP/submission.json" 2>&1 | tee "$RUN_TMP/submission-result/log.txt"
+      - name: Check out trusted MAS validation tooling
+        uses: actions/checkout@v4
+        with:
+          repository: Moemu/Muika-After-Story
+          ref: ${{ vars.MAS_MARKET_TOOLING_REF || 'main' }}
+          path: core-tooling
+          sparse-checkout: muika/plugin/market
+          persist-credentials: false
+      - name: Validate with latest MAS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_TMP: ${{ runner.temp }}
+        run: |
+          if jq -e '.entry.withdrawn' "$RUN_TMP/submission.json" >/dev/null; then
+            printf 'MAS_CHECK_WITHDRAWAL\n' > "$RUN_TMP/submission-result/check.txt"
+            jq 'del(.config)' "$RUN_TMP/submission.json" > "$RUN_TMP/submission-result/entry.json"
+            exit 0
+          fi
+          tag=$(gh api repos/Moemu/Muika-After-Story/releases/latest --jq .tag_name)
+          docker build -f scripts/validation.Dockerfile --build-arg "MAS_TAG=$tag" --build-context tooling=core-tooling -t mas-validation .
+          chmod 644 "$RUN_TMP/submission.json"
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$marker"
+          set +e
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 2g \
+            --mount "type=bind,src=$RUN_TMP/submission.json,dst=/opt/submission.json,readonly" \
+            mas-validation sh -c 'python -m venv --system-site-packages /tmp/check-venv && /tmp/check-venv/bin/python /opt/check.py /opt/submission.json' \
+            2>&1 | tee "$RUN_TMP/submission-result/log.txt"
+          status=${PIPESTATUS[0]}
+          echo "::$marker::"
+          if [[ "$status" -ne 0 ]]; then exit "$status"; fi
+          sha=$(tail -n 1 "$RUN_TMP/submission-result/log.txt")
+          if [[ ! "$sha" =~ ^MAS_CHECK_(COMMIT=[0-9a-f]{40}|WITHDRAWAL)$ ]]; then exit 1; fi
+          printf '%s\n' "$sha" > "$RUN_TMP/submission-result/check.txt"
+          jq 'del(.config)' "$RUN_TMP/submission.json" > "$RUN_TMP/submission-result/entry.json"
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: submission-result
+          path: ${{ runner.temp }}/submission-result
+          retention-days: 2
+
+  result:
+    needs: [submission, check]
+    if: always() && needs.submission.result == 'success' && needs.check.result != 'skipped' && !cancelled()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      ISSUE: ${{ github.event.issue.number }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: submission-result
+          path: ${{ runner.temp }}/submission-result
+      - name: Report validation failure
+        if: needs.check.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_TMP: ${{ runner.temp }}
+        run: |
+          python scripts/report.py "$RUN_TMP/submission-result/log.txt" > "$RUN_TMP/comment.md"
+          gh issue comment "$ISSUE" --body-file "$RUN_TMP/comment.md"
+      - name: Get PR writer token
+        if: needs.check.result == 'success'
+        id: app
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Create or update submission PR
+        if: needs.check.result == 'success'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          RUN_TMP: ${{ runner.temp }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE" > "$RUN_TMP/current-issue.json"
+          python scripts/index.py apply "$RUN_TMP/current-issue.json" "$RUN_TMP/submission-result/entry.json"
+          python scripts/index.py build "$RUN_TMP/validated-index"
+          gh auth setup-git
+          branch="submission/issue-$ISSUE"
+          git switch -c "$branch"
+          git config user.name 'MAS Index Bot'
+          git config user.email 'mas-index-bot@users.noreply.github.com'
+          git add entries
+          git commit -m "Update index from issue #$ISSUE"
+          git fetch origin "+refs/heads/$branch:refs/remotes/origin/$branch" || true
+          git push --force-with-lease origin "$branch"
+          id=$(jq -r .entry.id "$RUN_TMP/submission-result/entry.json")
+          digest=$(jq -r .issue_digest "$RUN_TMP/submission-result/entry.json")
+          sha=$(cat "$RUN_TMP/submission-result/check.txt")
+          printf 'Closes #%s\n\nCI: `%s`\n\n<!-- mas-submission:%s:%s -->\n' "$ISSUE" "$sha" "$ISSUE" "$digest" > "$RUN_TMP/pr.md"
+          number=$(gh pr list --head "$branch" --json number --jq '.[0].number // empty')
+          if [[ -z "$number" ]]; then
+            gh pr create --base "$DEFAULT_BRANCH" --head "$branch" --title "Index: $id" --body-file "$RUN_TMP/pr.md"
+          else
+            gh pr edit "$number" --title "Index: $id" --body-file "$RUN_TMP/pr.md"
+            gh pr ready "$number"
+          fi

@@ -1,0 +1,64 @@
+name: Index
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate all entries
+        run: python scripts/index.py build "${{ runner.temp }}/index"
+      - name: Validate submission revision
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'submission/issue-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/verify_pr.py
+
+  publish:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    needs: validate
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-index
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Publish machine-readable index and generated directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESTINATION: ${{ runner.temp }}/published-index
+        run: |
+          branch=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          if [[ "$branch" != "$GITHUB_SHA" ]]; then exit 0; fi
+          gh auth setup-git
+          git init --initial-branch=index "$DESTINATION"
+          git -C "$DESTINATION" remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          if git -C "$DESTINATION" ls-remote --exit-code origin refs/heads/index >/dev/null; then
+            git -C "$DESTINATION" fetch --depth 1 origin index
+            git -C "$DESTINATION" reset --hard FETCH_HEAD
+          fi
+          python scripts/index.py build "$DESTINATION"
+          git -C "$DESTINATION" config user.name 'github-actions[bot]'
+          git -C "$DESTINATION" config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git -C "$DESTINATION" add index-v1.json README.md
+          if git -C "$DESTINATION" diff --cached --quiet; then exit 0; fi
+          git -C "$DESTINATION" commit -m "Publish index from $GITHUB_SHA"
+          git -C "$DESTINATION" push origin index

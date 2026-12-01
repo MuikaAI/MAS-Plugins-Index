@@ -1,5 +1,6 @@
 # ----------------------------------------------------------------------------
 # DEFAULT OWNERS
 # ----------------------------------------------------------------------------
-plugins.json    @MuikaAI/Bot
-README.md    @MuikaAI/Bot
+/entries/ @MuikaAI/Bot
+/.github/ @MuikaAI/Bot
+/scripts/ @MuikaAI/Bot
