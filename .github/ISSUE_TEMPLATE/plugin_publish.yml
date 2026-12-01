@@ -1,14 +1,14 @@
 name: 发布插件
 title: "Plugin: {name}"
-description: 发布插件到 Muicebot 索引库
+description: 新增或变更 MAS 插件、人格模板
 labels: ["Plugin"]
 body:
   - type: input
     id: name
     attributes:
       label: 插件名
-      description: 插件纯英文名称
-      placeholder: e.g. picstatus
+      description: 填写 owner/repo。变更项目来源时使用已有条目名。
+      placeholder: MuikaAI/MAS-Plugin-Status
     validations:
       required: true
 
@@ -16,19 +16,19 @@ body:
     id: description
     attributes:
       label: 插件描述
-      description: 插件描述
+      description: 新增时填写。变更时可留空，保留已有描述。
       placeholder: 'e.g. 基于 nonebot_plugin_htmlrender 的 Muicebot 状态插件'
     validations:
-      required: true
+      required: false
 
   - type: input
     id: module
     attributes:
       label: 插件模块名
-      description: 插件模块名(必须是可导入的)
+      description: 插件填入口文件或包目录，可省略。模板填写文件路径。填写 auto 可恢复插件默认入口。
       placeholder: e.g. muicebot_plugin_status
     validations:
-      required: true
+      required: false
 
   - type: input
     id: repo
@@ -37,7 +37,42 @@ body:
       description: Github 项目链接
       placeholder: 'eg. https://github.com/MuikaAI/Muicebot-Plugin-Status'
     validations:
+      required: false
+
+  - type: dropdown
+    id: operation
+    attributes:
+      label: 操作
+      options: [新增, 变更]
+      default: 0
+    validations:
       required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: 条目类型
+      options: [保持, plugin, template]
+      default: 0
+
+  - type: dropdown
+    id: source
+    attributes:
+      label: 发行方式
+      options: [保持, release, branch]
+      default: 0
+
+  - type: input
+    id: branch
+    attributes:
+      label: 分支
+      description: 选择 branch 时填写。
+
+  - type: input
+    id: withdrawn
+    attributes:
+      label: 下架原因
+      description: 变更条目时填写下架原因，或填写 restore 恢复收录。
 
   - type: textarea
     id: config

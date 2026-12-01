@@ -2,190 +2,296 @@ name: Plugin Test and Publish
 
 on:
   issues:
-    types: [opened, reopened]
+    types: [opened, reopened, edited, closed]
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [closed]
+  pull_request:
+    types: [opened, synchronize, reopened, edited, ready_for_review]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.issue.number || github.run_id }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
-  check:
+  validate:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    name: check
-    # do not run on forked PRs, do not run on not related issues, do not run on pr comments
-    # This condition now checks for three things:
-    # 1. Was the event a new or reopened issue?
-    # 2. Was the event a comment containing '/retest'?
-    # 3. And crucially, was this comment NOT on a pull request?
-    if: |
-      (
-        github.event_name == 'issues' &&
-        (github.event.action == 'opened' || github.event.action == 'reopened')
-      ) ||
-      (
-        github.event_name == 'issue_comment' &&
-        github.actor != 'muiceai[bot]' &&
-        contains(github.event.comment.body, '/retest') && !github.event.issue.pull_request &&
-        (
-          github.event.comment.user.login == github.event.issue.user.login ||
-          contains(fromJson('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
-        )
-      )
+    permissions:
+      contents: read
+      issues: read
     steps:
-      - run: echo "Check passed"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const entries = JSON.parse(require('node:fs').readFileSync('plugins.json', 'utf8'))
+            if (!entries || typeof entries !== 'object' || Array.isArray(entries)) {
+              throw new Error('plugins.json 必须按条目名称保存索引。')
+            }
+            for (const [name, record] of Object.entries(entries)) {
+              if (!record || ['module', 'description', 'repo'].some(key => typeof record[key] !== 'string')) {
+                throw new Error('无效的索引条目 ' + name)
+              }
+            }
+
+            const marker = context.payload.pull_request.body?.match(/<!-- mas-issue:([0-9]+):([a-f0-9]{64}) -->/)
+            if (marker) {
+              const {data: issue} = await github.rest.issues.get({...context.repo, issue_number: Number(marker[1])})
+              const digest = require('node:crypto').createHash('sha256')
+                .update(JSON.stringify([issue.title, issue.body])).digest('hex')
+              if (issue.state !== 'open' || digest !== marker[2]) {
+                throw new Error('原 Issue 已变更。请重新运行投稿检查。')
+              }
+            }
+
+  check:
+    if: >-
+      startsWith(github.event.issue.title, 'Plugin:') &&
+      (github.event_name == 'issues' ||
+      (github.event_name == 'issue_comment' && github.event.issue.state == 'open' &&
+      !github.event.issue.pull_request && github.event.comment.body == '/retest' &&
+      (github.event.comment.user.login == github.event.issue.user.login ||
+      contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association))))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      request: ${{ steps.issue.outputs.request }}
+      error: ${{ steps.issue.outputs.error }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        id: issue
+        with:
+          script: |
+            const fs = require('node:fs')
+            const {issue} = context.payload
+            const prs = await github.rest.pulls.list({
+              ...context.repo,
+              head: context.repo.owner + ':plugin/add-' + issue.number,
+              state: 'open',
+            })
+            const pr = prs.data[0]
+            if (pr && !pr.draft) {
+              await github.graphql(
+                'mutation($id: ID!) {convertPullRequestToDraft(input: {pullRequestId: $id}) {pullRequest {id}}}',
+                {id: pr.node_id},
+              )
+            }
+            if (issue.state !== 'open') return
+
+            try {
+              const panels = (issue.body || '').split(/^### ([^\r\n]+)\r?\n/gm)
+              const fields = new Map()
+              for (let index = 1; index < panels.length; index += 2) {
+                const value = panels[index + 1].trim()
+                if (!value || value === '_No response_') continue
+                if (fields.has(panels[index])) throw new Error('重复的表单字段 ' + panels[index])
+                fields.set(panels[index], value)
+              }
+
+              const id = (fields.get('插件名') || '').toLowerCase()
+              const pattern = /^[a-z0-9][a-z0-9-]{0,38}\/[a-z0-9_.-]{1,100}$/
+              if (!pattern.test(id) || /\/\.\.?$/.test(id)) throw new Error('插件名应为 owner/repo。')
+              const entries = JSON.parse(fs.readFileSync('plugins.json', 'utf8'))
+              const previous = entries[id]
+              const operation = fields.get('操作') || '新增'
+              if (operation === '新增' && previous) throw new Error('条目已存在。请选择变更。')
+              if (operation !== '新增' && !previous) throw new Error('找不到要变更的条目。')
+
+              const record = previous ? {...previous} : {module: '', description: '', repo: ''}
+              for (const [label, key] of [
+                ['插件描述', 'description'], ['项目链接', 'repo'], ['条目类型', 'kind'],
+                ['发行方式', 'source'], ['分支', 'branch'], ['下架原因', 'withdrawn'],
+              ]) {
+                const value = fields.get(label)
+                if (value && value !== '保持') record[key] = value
+              }
+
+              const moduleName = fields.get('插件模块名')
+              record.module = moduleName === 'auto' ? '' : moduleName ?? record.module ?? ''
+              if (record.source === 'release') delete record.branch
+              if (record.withdrawn === 'restore') delete record.withdrawn
+              if (record.repo) record.repo = record.repo.replace(/\/+$/, '')
+              const repository = record.repo?.match(/^https:\/\/github\.com\/(.+)$/)?.[1].toLowerCase()
+              if (!repository || !pattern.test(repository) || /\/\.\.?$/.test(repository) || !record.description ||
+                  !['plugin', 'template'].includes(record.kind) || !['release', 'branch'].includes(record.source) ||
+                  (record.source === 'branch' && !record.branch) || (record.kind === 'template' && !record.module)) {
+                throw new Error('请检查仓库、描述、类型、发行方式和入口。')
+              }
+
+              const fence = String.fromCharCode(96).repeat(3)
+              const rawConfig = fields.get('插件配置') || ''
+              const config = rawConfig.startsWith(fence) && rawConfig.endsWith(fence)
+                ? rawConfig.split(/\r?\n/).slice(1, -1).join('\n')
+                : rawConfig
+              const digest = require('node:crypto').createHash('sha256')
+                .update(JSON.stringify([issue.title, issue.body])).digest('hex')
+              core.setOutput('request', JSON.stringify({id, record, previous: previous || null, config, digest}))
+            } catch (error) {
+              core.setOutput('error', error.message)
+            }
 
   plugin_test:
     name: Run Plugin Test
-    runs-on: ubuntu-latest
-    permissions:
-      issues: read
     needs: check
+    if: needs.check.outputs.request != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     outputs:
-      plugin_name: ${{ steps.plugin-test.outputs.plugin_name }}
-      should_skip: ${{ steps.plugin-test.outputs.should_skip }}
+      revision: ${{ steps.plugin-test.outputs.revision }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Setup Python
-        id: setup_python
-        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-
-      - name: Setup Muicebot
-        id: setup-muicebot
-        if: ${{ !startsWith(github.event_name, 'pull_request') }}
-        run: |
-          git clone -b main https://github.com/Moemu/Muicebot.git
-          cd Muicebot
-          mkdir plugins
-          python -m pip install --user pipx
-          python -m pipx ensurepath
-          pipx install nb-cli
-          python -m pip install .[dev] "nonebot-plugin-orm[sqlite]" nonebot-adapter-onebot nonebot2[fastapi]
-          nb orm upgrade
-
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
       - name: Run Test
         id: plugin-test
-        if: ${{ !startsWith(github.event_name, 'pull_request') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST: ${{ needs.check.outputs.request }}
         run: |
-          cp plugin_test.py Muicebot
-          cd Muicebot
-          python plugin_test.py
+          printf '%s' "$REQUEST" > "$RUNNER_TEMP/mas-submission.json"
+          chmod 644 "$RUNNER_TEMP/mas-submission.json"
+          tag=$(gh api repos/Moemu/Muika-After-Story/releases/latest --jq .tag_name)
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          echo "::stop-commands::$marker"
+          set +e
+          docker run --rm --cap-drop ALL --security-opt no-new-privileges --pids-limit 256 --memory 2g \
+            --user 65534:65534 --env HOME=/tmp --env "MAS_TAG=$tag" \
+            --mount "type=bind,src=$PWD/plugin_test.py,dst=/opt/plugin_test.py,readonly" \
+            --mount "type=bind,src=$RUNNER_TEMP/mas-submission.json,dst=/opt/submission.json,readonly" \
+            python:3.12 bash -euc '
+              git clone --quiet --depth 1 --branch "$MAS_TAG" https://github.com/Moemu/Muika-After-Story.git /tmp/mas
+              python -m venv /tmp/venv
+              /tmp/venv/bin/python -m pip install --quiet /tmp/mas
+              cd /tmp
+              /tmp/venv/bin/python /opt/plugin_test.py --check /opt/submission.json
+            ' 2>&1 | tee "$RUNNER_TEMP/mas-test.log"
+          status=${PIPESTATUS[0]}
+          echo "::$marker::"
+          if [[ "$status" -ne 0 ]]; then exit "$status"; fi
+          revision=$(tail -n 1 "$RUNNER_TEMP/mas-test.log")
+          [[ "$revision" =~ ^MAS_CHECK=([0-9a-f]{40}|withdrawn)$ ]] || exit 1
+          echo "revision=${revision#MAS_CHECK=}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: mas-test-log
+          path: ${{ runner.temp }}/mas-test.log
+          if-no-files-found: ignore
 
-      - name: Check if skipped
-        if: steps.plugin-test.outputs.should_skip == 'true'
-        run: echo "Skipping PR creation as requested by the test script." && exit 0
-
+  publish:
+    needs: [check, plugin_test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - uses: actions/github-script@v7
+        env:
+          REQUEST: ${{ needs.check.outputs.request }}
+        with:
+          script: |
+            const fs = require('node:fs')
+            const {id, record, previous, digest} = JSON.parse(process.env.REQUEST)
+            const {data: issue} = await github.rest.issues.get({...context.repo, issue_number: context.issue.number})
+            const current = require('node:crypto').createHash('sha256')
+              .update(JSON.stringify([issue.title, issue.body])).digest('hex')
+            const entries = JSON.parse(fs.readFileSync('plugins.json', 'utf8'))
+            if (issue.state !== 'open' || current !== digest ||
+                JSON.stringify(entries[id] ?? null) !== JSON.stringify(previous)) {
+              throw new Error('Issue 或索引条目已变更。请重新检查。')
+            }
+            entries[id] = record
+            fs.writeFileSync('plugins.json', JSON.stringify(entries, null, 4))
+            core.exportVariable('PLUGIN_NAME', id)
+            core.exportVariable('ISSUE_DIGEST', digest)
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Generate README
+        run: |
+          python -m pip install jinja2
+          python plugin_test.py --render .
       - name: Generate App Token
         id: generate-token
-        if: steps.plugin-test.outputs.should_skip != 'true'
         uses: actions/create-github-app-token@v1
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
       - name: Setup Git
         run: |
           git config user.name "MuiceAI[bot]"
           git config user.email "1405895+MuiceAI[bot]@users.noreply.github.com"
-
       - name: Create Pull Request
-        id: create-pull-request
+        id: pull
         uses: peter-evans/create-pull-request@v7
-        if: steps.plugin-test.outputs.should_skip != 'true'
         with:
           token: ${{ steps.generate-token.outputs.token }}
-          commit-message: 'Plugin: ${{ steps.plugin-test.outputs.plugin_name }}'
+          author: "MuiceAI[bot] <1405895+MuiceAI[bot]@users.noreply.github.com>"
+          committer: "MuiceAI[bot] <1405895+MuiceAI[bot]@users.noreply.github.com>"
+          commit-message: 'Plugin: ${{ env.PLUGIN_NAME }}'
           branch: plugin/add-${{ github.event.issue.number }}
           delete-branch: true
-          title: '[Plugin] ${{ steps.plugin-test.outputs.plugin_name }}'
-          body: 'resolve #${{ github.event.issue.number }}'
-          labels: Plugin
+          title: '[Plugin] ${{ env.PLUGIN_NAME }}'
+          body: |
+            resolve #${{ github.event.issue.number }}
+
+            CI: ${{ needs.plugin_test.outputs.revision }}
+
+            <!-- mas-issue:${{ github.event.issue.number }}:${{ env.ISSUE_DIGEST }} -->
           draft: false
-
-  close_issue:
-    if: github.event.pull_request.merged == true
-    runs-on: ubuntu-latest
-    permissions:
-      issues: write
-    steps:
-      - name: Generate App Token
-        id: generate-token
-        uses: actions/create-github-app-token@v1
-        with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
-      - uses: actions/github-script@v7
-        with:
-          github-token: ${{ steps.generate-token.outputs.token }}
-          script: |
-            const issueNumber = context.payload.pull_request.body.match(/#(\d+)/)?.[1];
-            if (!issueNumber) {
-              core.setFailed("No issue number found in PR body.");
-            } else {
-              await github.rest.issues.update({
-                issue_number: issueNumber,
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                state: "closed"
-              });
-            }
+          add-paths: |
+            plugins.json
+            README.md
+      - name: Mark validated PR ready
+        if: steps.pull.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR_NUMBER: ${{ steps.pull.outputs.pull-request-number }}
+        run: |
+          if [[ "$(gh pr view "$PR_NUMBER" --json isDraft --jq .isDraft)" == true ]]; then
+            gh pr ready "$PR_NUMBER"
+          fi
 
   send_message:
+    needs: [check, plugin_test]
+    if: >-
+      always() && !cancelled() &&
+      (needs.check.outputs.error != '' || needs.plugin_test.result == 'failure')
     runs-on: ubuntu-latest
-    needs: plugin_test
-    if: |
-      always() && !startsWith(github.event_name, 'pull_request') &&
-      needs.plugin_test.outputs.should_skip != 'true' &&
-      github.actor != 'muiceai[bot]'
     permissions:
       issues: write
     steps:
-      - name: Generate App Token
-        id: generate-token
-        uses: actions/create-github-app-token@v1
+      - uses: actions/download-artifact@v4
+        if: needs.plugin_test.result == 'failure'
+        continue-on-error: true
         with:
-          app-id: ${{ secrets.APP_ID }}
-          private-key: ${{ secrets.APP_PRIVATE_KEY }}
-
-      - name: Comment on Issue
-        uses: actions/github-script@v7
+          name: mas-test-log
+          path: ${{ runner.temp }}/mas-test-log
+      - uses: actions/github-script@v7
+        env:
+          ISSUE_ERROR: ${{ needs.check.outputs.error }}
         with:
-          github-token: ${{ steps.generate-token.outputs.token }}
           script: |
-            const result = '${{ needs.plugin_test.result }}';
-            const issueNumber = context.payload.issue.number;
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-
-            let outputMessage = "## 📃 商店发布检查结果\n\n";
-
-            // 检查具体失败的步骤
-            if (result === 'failure') {
-              outputMessage += "**❌ 啊嘞嘞？测试失败了喵！？**\n\n";
-              outputMessage += "**以下是可能的原因**:\n";
-              outputMessage += "- 插件代码存在语法错误\n";
-              outputMessage += "- 无法获取插件元数据\n";
-              outputMessage += "- 请参阅[工作流运行日志](" + runUrl +  ")查看更多详情\n\n"
-            }
-
-            else {
-              outputMessage += "**✅ Kira~插件测试通过了喵✨**\n\n"
-              outputMessage += "请等待[沐雪的好朋友们](https://github.com/orgs/MuikaAI/people)审阅您的插件实现，不用担心，他们会看看还有什么还可以优化的地方的！\n\n"
-            }
-
-            outputMessage += "---\n\n"
-            outputMessage += "💡当插件加载测试失败时，请在推送新代码后在 issue 线程下回复 `/retest` 以重新触发测试。\n\n"
-            outputMessage += "<small>Powered by [MuiceAI](https://github.com/apps/MuiceAI) Workflow</small>"
-
-            await github.rest.issues.createComment({
-              issue_number: issueNumber,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              body: outputMessage
-            });
+            const fs = require('node:fs')
+            const path = require('node:path').join(process.env.RUNNER_TEMP, 'mas-test-log', 'mas-test.log')
+            const error = process.env.ISSUE_ERROR || (fs.existsSync(path) ? fs.readFileSync(path, 'utf8').slice(-8000) : '')
+            const raw = error.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+            const run = context.serverUrl + '/' + context.repo.owner + '/' + context.repo.repo + '/actions/runs/' + context.runId
+            const details = raw ? `\n\n<pre>${raw}</pre>` : ''
+            const body = `## 📃 商店发布检查结果\n\n检查未通过。修正后回复 /retest。${details}\n\n[完整工作流日志](${run})`
+            await github.rest.issues.createComment({...context.repo, issue_number: context.issue.number, body})

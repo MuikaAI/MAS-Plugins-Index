@@ -1,281 +1,139 @@
-"""
-Muicebot 插件测试实现
+"""使用 MAS 正式版检查投稿，或用原模板生成 README。"""
 
-修改自 https://github.com/zhenxun-org/zhenxunflow/releases/latest/download/plugin_test.py
+from __future__ import annotations
 
-感谢 zhenxun 项目实现！
-"""
-
+import argparse
+import asyncio
 import json
 import os
-import re
-import sys
-from asyncio import create_subprocess_shell, run, subprocess
-from dataclasses import dataclass
 from pathlib import Path
-from typing import NoReturn, Optional
+from tempfile import TemporaryDirectory
 
-import nonebot
 from jinja2 import Environment, FileSystemLoader
-from nonebot.adapters.onebot.v11 import Adapter
-
-ISSUE_PATTERN = r"### {}\s+([^\s#].*?)(?=(?:\s+###|$))"
-PLUGIN_NAME_PATTERN = re.compile(ISSUE_PATTERN.format("插件名"))
-PLUGIN_MODULE_NAME_PATTERN = re.compile(ISSUE_PATTERN.format("插件模块名"))
-PLUGIN_DESCRIPTION_PATH_PATTERN = re.compile(ISSUE_PATTERN.format("插件描述"))
-PLUGIN_GITHUB_URL_PATTERN = re.compile(ISSUE_PATTERN.format("项目链接"))
-PLUGIN_CONFIG_PATTERN = re.compile(r"### 插件配置\s+```(?:\w+)?\s?([\s\S]*?)```")
-
-PLUGINS_FILE = "../plugins.json"
-TEMPLATE_FILE = "README.md.jinja2"
-OUTPUT_FILE = "../README.md"
-
-MUICEBOT_PLUGINS_PATH = Path("./plugins")
 
 
-@dataclass
-class NewPluginRequest:
-    name: str
-    module: str
-    description: str
-    repo: str
-    config: Optional[str] = None
-
-    @staticmethod
-    def extract_from_issue(body: str) -> "NewPluginRequest":
-        name = PLUGIN_NAME_PATTERN.search(body)
-        module = PLUGIN_MODULE_NAME_PATTERN.search(body)
-        description = PLUGIN_DESCRIPTION_PATH_PATTERN.search(body)
-        repo = PLUGIN_GITHUB_URL_PATTERN.search(body)
-        config = PLUGIN_CONFIG_PATTERN.search(body)
-
-        if not all([name, module, description, repo]):
-            skip(f"issue 体内容不完整: {body}")
-
-        config = config or None
-
-        return NewPluginRequest(
-            name=name.group(1).strip(),  # type:ignore
-            module=module.group(1).strip(),  # type:ignore
-            description=description.group(1).strip(),  # type:ignore
-            repo=repo.group(1).strip(),  # type:ignore
-            config=config.group(1).strip(),  # type:ignore
-        )
-
-
-def skip(msg: str) -> NoReturn:
-    """
-    因不满足特定条件而跳过工作流
-    """
-    print(f"🤔{msg}")
-    with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-        f.write("should_skip=true\n")
-    sys.exit(0)
-
-
-def error(msg: str) -> NoReturn:
-    """
-    因测试流程中失败而中止工作流
-    """
-    print(f"❌{msg}")
-    sys.exit(1)
-
-
-async def run_command(command: str, cwd: Path, error_message: str):
-    """Helper to run a shell command and handle errors."""
-    proc = await create_subprocess_shell(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd
+def render_readme(root: Path) -> None:
+    """使用现有索引和 Jinja 模板生成 README。"""
+    plugins = json.loads((root / "plugins.json").read_text(encoding="utf-8"))
+    environment = Environment(
+        loader=FileSystemLoader(root), trim_blocks=True, lstrip_blocks=True
     )
-    _stdout, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        stderr_decoded = stderr.decode(errors="ignore").strip()
-        error(f"{error_message}: {stderr_decoded}")
+    rendered = environment.get_template("README.md.jinja2").render(plugins=plugins)
+
+    (root / "README.md").write_text(rendered, encoding="utf-8")
 
 
-def extract_issue_body() -> NewPluginRequest:
-    """
-    解析 Issue 负载
-    """
-    event_path = os.environ.get("GITHUB_EVENT_PATH")
-    event_name = os.environ.get("GITHUB_EVENT_NAME")
+async def validate_submission(input_path: Path) -> None:
+    """下载投稿指定提交，并试加载插件或渲染模板。"""
+    import aiohttp
+    from dotenv import dotenv_values
+    from muika.core.state import MuikaState
+    from muika.template.model import PromptTemplatesData
 
-    if event_path is None:
-        skip("未找到 GITHUB_EVENT_PATH，已跳过")
-
-    elif event_name not in ["issues", "issue_comment"]:
-        skip(f"不支持的事件: {event_name}，已跳过")
-
-    with open(event_path, encoding="utf8") as f:
-        event = json.load(f)
-
-    issue = event["issue"]
-    issue_body = issue.get("body")
-    pull_request = issue.get("pull_request")
-    state = issue.get("state")
-    labels = issue.get("labels", [])
-
-    if pull_request:
-        skip("评论在拉取请求下，已跳过")
-
-    elif state != "open":
-        skip("议题未开启，已跳过")
-
-    elif not any(label["name"] == "Plugin" for label in labels):
-        skip("议题与插件发布无关，已跳过")
-
-    return NewPluginRequest.extract_from_issue(issue_body)
-
-
-async def install_plugin(plugin_info: NewPluginRequest):
-    """
-    安装插件依赖
-    """
-    repo = plugin_info.repo
-    name = plugin_info.name
-
-    # git clone
-    await run_command(
-        f"git clone {repo} {name}",
-        cwd=MUICEBOT_PLUGINS_PATH,
-        error_message=f"拉取 {repo} 时发生错误",
-    )
-
-    # python -m pip install
-    plugin_path = Path(MUICEBOT_PLUGINS_PATH) / name
-
-    if (plugin_path / "requirements.txt").exists():
-        await run_command(
-            "python -m pip install -r requirements.txt",
-            cwd=plugin_path,
-            error_message="安装插件依赖 (requirements.txt) 时发生错误",
+    try:
+        from muika.plugin.market.catalog import (
+            Entry,
+            download_archive,
+            find_plugin_entry,
+            module_stem,
+            relative_entry,
+            resolve_source,
+            unpack_archive,
         )
-    elif (plugin_path / "pyproject.toml").exists():
-        await run_command(
-            "python -m pip install .",
-            cwd=plugin_path,
-            error_message="安装插件依赖 (pyproject.toml) 时发生错误",
-        )
+        from muika.plugin.market.dependencies import install_dependencies, run_python
+    except ModuleNotFoundError as exc:
+        if not (exc.name or "").startswith("muika.plugin.market"):
+            raise
+        raise RuntimeError("最新 MAS 正式版尚未包含插件索引检查模块。") from exc
 
+    request = json.loads(input_path.read_text(encoding="utf-8"))
+    record = request["record"]
+    fields = {
+        **record,
+        "id": request["id"],
+        "repository": record["repo"].removeprefix("https://github.com/"),
+    }
+    if record["module"]:
+        fields["entry"] = record["module"]
 
-def save_config(plugin_info: NewPluginRequest):
-    """
-    保存插件配置
-    """
-    if not plugin_info.config:
+    entry = Entry.from_dict(fields)
+    if entry.withdrawn:
+        print("MAS_CHECK=withdrawn")
         return
 
-    with open(".env", "a+", encoding="utf8") as f:
-        f.write("\n" + plugin_info.config)
+    async with aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=90)
+    ) as session:
+        _, sha = await resolve_source(session, entry)
+        archive = await download_archive(session, entry.repository, sha)
 
+    with TemporaryDirectory(prefix="mas-submission-") as temporary:
+        work = Path(temporary)
+        source = unpack_archive(archive, work / "source")
 
-async def plugin_test(plugin_info: NewPluginRequest):
-    nonebot.init()
-    driver = nonebot.get_driver()
-    driver.register_adapter(Adapter)
-    nonebot.load_plugin("muicebot")
+        if entry.kind == "template":
+            assert entry.entry is not None
+            template_path = source.joinpath(*relative_entry(entry.entry).parts)
+            if not template_path.is_file():
+                raise ValueError(f"未找到模板文件 {entry.entry}。")
 
-    from muicebot.plugin import load_plugin
+            environment = Environment(loader=FileSystemLoader(source), autoescape=True)
+            template = environment.get_template(entry.entry)
 
-    plugin_path = Path("plugins") / plugin_info.name / plugin_info.module
-    if not plugin_path.exists():
-        error(f"插件路径 {plugin_path} 不存在！请检查插件目录结构。")
+            for first_session in (True, False):
+                context = PromptTemplatesData(
+                    event_type="session_bootstrap",
+                    state=MuikaState(),
+                    is_chat=True,
+                    is_first_session=first_session,
+                )
+                template.render(context.model_dump())
 
-    try:
-        plugin = load_plugin(plugin_path)
-    except Exception as e:
-        error(f"加载插件 {plugin_info.name} 时发生错误: {e}")
+        else:
+            plugin = find_plugin_entry(source, entry)
+            await install_dependencies(source, work)
 
-    if not plugin:
-        error("无法加载插件！")
+            name = module_stem(entry.id)
+            candidate = work / (f"{name}.py" if plugin.is_file() else name)
+            plugin.rename(candidate)
 
-    metadata = plugin.meta
-    if not metadata:
-        error("未检测到插件元数据，请先补充")
+            config = work / ".env"
+            config.write_text(request["config"], encoding="utf-8")
+            public_values = {
+                key: value
+                for key, value in dotenv_values(config).items()
+                if value is not None
+            }
+            environment = {
+                **os.environ,
+                **public_values,
+                "DATA_DIR": str(work / "data"),
+            }
 
-    # metadata = {
-    #     "name": plugin_info.name,
-    #     "module": plugin_info.module,
-    #     "description": metadata.description,
-    #     "usage": metadata.usage,
-    #     "repo": plugin_info.repo,
-    # }
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf8") as f:
-        f.write(f"plugin_name={plugin_info.name}\n")
+            status, output = await run_python(
+                "-m",
+                "muika.plugin.market.check",
+                f"plugins.{name}",
+                str(candidate),
+                cwd=work,
+                env=environment,
+                timeout=60,
+            )
+            print(output, end="")
+            if status or "MAS_MARKET_PROBE_OK" not in output.splitlines():
+                raise RuntimeError(f"MAS 探针退出码 {status}。")
 
-
-def update_plugins_json(
-    plugin_module: str,
-    plugin_name: str,
-    plugin_desc: str,
-    plugin_repo: str,
-):
-    """
-    更新插件索引
-    """
-    try:
-        with open(PLUGINS_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except json.JSONDecodeError:
-        error("❌无法解析 JSON")
-    except FileNotFoundError:
-        print("⚠️插件索引文件不存在！正在新建...")
-        data = {}
-    except Exception as e:
-        error(f"❌发生了未知错误 {e}")
-
-    data[plugin_name] = {
-        "module": plugin_module,
-        "description": plugin_desc,
-        "repo": plugin_repo,
-    }
-
-    try:
-        with open(PLUGINS_FILE, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=4)
-        print("✅成功更新 Plugin.json!")
-    except Exception as e:
-        error(f"❌发生了未知错误 {e}")
-
-
-def render_plugins_markdown():
-    with open(PLUGINS_FILE, "r", encoding="utf-8") as f:
-        plugins = json.load(f)
-
-    env = Environment(
-        loader=FileSystemLoader(".."),
-        autoescape=False,
-        trim_blocks=True,
-        lstrip_blocks=True,
-    )
-    template = env.get_template(TEMPLATE_FILE)
-
-    rendered = template.render(plugins=plugins)
-
-    with open(OUTPUT_FILE, "w", encoding="utf-8") as f:
-        f.write(rendered)
-
-    print(f"✅ 已成功生成: {OUTPUT_FILE}")
+    print(f"MAS_CHECK={sha}", flush=True)
 
 
 if __name__ == "__main__":
-    print("🛠️开始 Python 工作流...")
-    print("🛠️提取插件信息 ...")
-    plugin_info = extract_issue_body()
+    parser = argparse.ArgumentParser(description=__doc__)
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--check", type=Path)
+    operation.add_argument("--render", type=Path)
+    args = parser.parse_args()
 
-    print("🛠️安装插件依赖 ...")
-    run(install_plugin(plugin_info))
-    save_config(plugin_info)
-
-    print("🛠️运行插件测试 ...")
-    run(plugin_test(plugin_info))
-
-    print("🛠️更新索引JSON ...")
-    update_plugins_json(
-        plugin_info.module,
-        plugin_info.name,
-        plugin_info.description,
-        plugin_info.repo,
-    )
-
-    print("🛠️更新 Readme.md ...")
-    render_plugins_markdown()
+    if args.check:
+        asyncio.run(validate_submission(args.check))
+    else:
+        render_readme(args.render)
